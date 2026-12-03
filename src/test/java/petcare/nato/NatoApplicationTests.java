@@ -1,4 +1,5 @@
 package petcare.nato;
+
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.servlet.Filter;
@@ -33,7 +34,7 @@ class NatoApplicationTests {
     @Autowired @Qualifier("springSecurityFilterChain") private Filter springSecurityFilterChain;
 
     private final ObjectMapper objectMapper = new ObjectMapper();
-	
+
     @Autowired private PasswordEncoder passwordEncoder;
 
     @Autowired private UsuarioRepository usuarioRepo;
@@ -107,7 +108,7 @@ class NatoApplicationTests {
         usuarioRepo.save(u);
     }
 
-    private String obtenerToken(String email, String password) throws Exception {
+    private JsonNode hacerLogin(String email, String password) throws Exception {
         String body = """
                 {
                   "email": "%s",
@@ -121,8 +122,11 @@ class NatoApplicationTests {
                 .andExpect(status().isOk())
                 .andReturn();
 
-        JsonNode json = objectMapper.readTree(result.getResponse().getContentAsString());
-        return json.get("token").asText();
+        return objectMapper.readTree(result.getResponse().getContentAsString());
+    }
+
+    private String obtenerToken(String email, String password) throws Exception {
+        return hacerLogin(email, password).get("token").asText();
     }
 
     @Test
@@ -220,5 +224,112 @@ class NatoApplicationTests {
                         .header("Authorization", "Bearer " + tokenVendedor))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.estado").value("PAGADA"));
+    }
+
+    @Test
+    void loginYRefreshToken_debeRotarTokensYPermitirAcceso() throws Exception {
+        JsonNode loginJson = hacerLogin("cliente@petcare.cl", "Cliente123!");
+        String refreshToken = loginJson.get("refreshToken").asText();
+
+        String refreshBody = """
+                {
+                  "refreshToken": "%s"
+                }
+                """.formatted(refreshToken);
+
+        MvcResult refreshResult = mockMvc.perform(post("/api/v1/auth/refresh")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(refreshBody))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.token").isNotEmpty())
+                .andExpect(jsonPath("$.refreshToken").isNotEmpty())
+                .andExpect(jsonPath("$.email").value("cliente@petcare.cl"))
+                .andReturn();
+
+        String nuevoAccessToken = objectMapper.readTree(refreshResult.getResponse().getContentAsString())
+                .get("token").asText();
+
+        mockMvc.perform(get("/api/v1/clientes")
+                        .header("Authorization", "Bearer " + nuevoAccessToken))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1));
+    }
+
+    @Test
+    void refreshTokenEnRutaProtegida_debeRetornar401() throws Exception {
+        JsonNode loginJson = hacerLogin("cliente@petcare.cl", "Cliente123!");
+        String refreshToken = loginJson.get("refreshToken").asText();
+
+        mockMvc.perform(get("/api/v1/citas")
+                        .header("Authorization", "Bearer " + refreshToken))
+                .andExpect(status().isUnauthorized())
+                .andExpect(jsonPath("$.error").isNotEmpty());
+    }
+
+    @Test
+    void clienteNoPuedeVerNiModificarDatosDeOtroCliente_debeRetornar403() throws Exception {
+        crearUsuario("otro@petcare.cl", "Otro123!", "CLIENTE");
+        String tokenOtroCliente = obtenerToken("otro@petcare.cl", "Otro123!");
+
+        // Al listar clientes, solo ve su propio alcance (ninguno en este caso)
+        mockMvc.perform(get("/api/v1/clientes")
+                        .header("Authorization", "Bearer " + tokenOtroCliente))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(0));
+
+        // No puede ver perfil ajeno por ID
+        mockMvc.perform(get("/api/v1/clientes/" + clienteGuardado.getId())
+                        .header("Authorization", "Bearer " + tokenOtroCliente))
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error").isNotEmpty());
+
+        // No puede listar mascotas ajenas
+        mockMvc.perform(get("/api/v1/mascotas/cliente/" + clienteGuardado.getId())
+                        .header("Authorization", "Bearer " + tokenOtroCliente))
+                .andExpect(status().isForbidden());
+
+        // Solo ADMIN puede eliminar clientes
+        mockMvc.perform(delete("/api/v1/clientes/" + clienteGuardado.getId())
+                        .header("Authorization", "Bearer " + tokenOtroCliente))
+                .andExpect(status().isForbidden());
+    }
+
+    @Test
+    void clienteNoPuedeAccederNiPagarOrdenAjena_debeRetornar403() throws Exception {
+        String tokenVendedor = obtenerToken("vendedor@petcare.cl", "Vendedor123!");
+
+        String nuevaOrden = """
+                {
+                  "clienteId": %d,
+                  "metodoPago": "TRANSFERENCIA",
+                  "items": [
+                    { "servicioId": %d, "cantidad": 1 }
+                  ]
+                }
+                """.formatted(clienteGuardado.getId(), servicioGuardado.getId());
+
+        MvcResult resCrear = mockMvc.perform(post("/api/v1/ordenes")
+                        .header("Authorization", "Bearer " + tokenVendedor)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content(nuevaOrden))
+                .andExpect(status().isCreated())
+                .andReturn();
+
+        Long ordenId = objectMapper.readTree(resCrear.getResponse().getContentAsString()).get("id").asLong();
+
+        crearUsuario("otro@petcare.cl", "Otro123!", "CLIENTE");
+        String tokenOtroCliente = obtenerToken("otro@petcare.cl", "Otro123!");
+
+        mockMvc.perform(get("/api/v1/ordenes/" + ordenId)
+                        .header("Authorization", "Bearer " + tokenOtroCliente))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(get("/api/v1/ordenes/cliente/" + clienteGuardado.getId())
+                        .header("Authorization", "Bearer " + tokenOtroCliente))
+                .andExpect(status().isForbidden());
+
+        mockMvc.perform(patch("/api/v1/ordenes/" + ordenId + "/pagar")
+                        .header("Authorization", "Bearer " + tokenOtroCliente))
+                .andExpect(status().isForbidden());
     }
 }
